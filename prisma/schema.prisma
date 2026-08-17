@@ -1,0 +1,254 @@
+// stockstuff — Prisma schema
+// SQLite-backed, single-org self-hosted inventory management platform.
+//
+// Invariants:
+//   * Money is integer cents (Int). No floats in money math anywhere.
+//   * Stock is an immutable append-only StockMovement ledger. On-hand is derived
+//     by summing signed movement qtys; StockLevel is a transactionally-maintained
+//     cache that must always equal the ledger (prove with `npm run db:recompute`).
+//   * Every movement is attributed to a User and a UTC timestamp.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+// ---------------------------------------------------------------------------
+// Users & sessions
+// ---------------------------------------------------------------------------
+
+enum Role {
+  admin
+  staff
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role     @default(staff)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  movements      StockMovement[] @relation("MovementAuthor")
+  purchaseOrders PurchaseOrder[] @relation("PurchaseOrderCreator")
+  sessions       Session[]
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------------
+// Catalog reference data
+// ---------------------------------------------------------------------------
+
+model Category {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products Product[]
+}
+
+model Location {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  address   String?
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  stockLevels     StockLevel[]
+  movementsFrom   StockMovement[] @relation("MovementFrom")
+  movementsTo     StockMovement[] @relation("MovementTo")
+  defaultForOrg   Settings[]      @relation("DefaultReceiveLocation")
+}
+
+model Supplier {
+  id           String   @id @default(cuid())
+  name         String
+  contactName  String?
+  contactEmail String?
+  contactPhone String?
+  terms        String?
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  products       Product[]       @relation("PreferredSupplier")
+  purchaseOrders PurchaseOrder[]
+}
+
+enum ProductStatus {
+  active
+  archived
+}
+
+model Product {
+  id                  String        @id @default(cuid())
+  sku                 String        @unique
+  name                String
+  description         String?
+  categoryId          String?
+  category            Category?     @relation(fields: [categoryId], references: [id])
+  unit                String        @default("each")
+  cost                Int           @default(0) // integer cents — weighted-average unit cost
+  price               Int           @default(0) // integer cents — sell price
+  barcode             String?
+  reorderPoint        Int           @default(0)
+  reorderQty          Int           @default(0)
+  preferredSupplierId String?
+  preferredSupplier   Supplier?     @relation("PreferredSupplier", fields: [preferredSupplierId], references: [id])
+  status              ProductStatus @default(active)
+  createdAt           DateTime      @default(now())
+  updatedAt           DateTime      @updatedAt
+
+  stockLevels StockLevel[]
+  movements   StockMovement[]
+  poLines     PurchaseOrderLine[]
+
+  @@index([barcode])
+  @@index([categoryId])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------------
+// Stock: derived cache + immutable ledger
+// ---------------------------------------------------------------------------
+
+model StockLevel {
+  id         String   @id @default(cuid())
+  productId  String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  locationId String
+  location   Location @relation(fields: [locationId], references: [id], onDelete: Cascade)
+  onHand     Int      @default(0) // signed sum of movement qtys for this product×location
+  updatedAt  DateTime @updatedAt
+
+  @@unique([productId, locationId])
+  @@index([locationId])
+}
+
+enum MovementType {
+  receive
+  ship
+  adjust
+  transfer
+}
+
+enum MovementReason {
+  damage
+  loss
+  found
+  count
+  expiry
+  other
+}
+
+model StockMovement {
+  id             String          @id @default(cuid())
+  type           MovementType
+  productId      String
+  product        Product         @relation(fields: [productId], references: [id])
+  fromLocationId String?
+  fromLocation   Location?       @relation("MovementFrom", fields: [fromLocationId], references: [id])
+  toLocationId   String?
+  toLocation     Location?       @relation("MovementTo", fields: [toLocationId], references: [id])
+  qty            Int // always a positive magnitude; sign implied by type/direction
+  unitCost       Int? // integer cents — snapshot at time of receive
+  reason         MovementReason? // required on adjust
+  reference      String?
+  note           String?
+  purchaseOrderId String?
+  purchaseOrder  PurchaseOrder?  @relation(fields: [purchaseOrderId], references: [id])
+  userId         String
+  user           User            @relation("MovementAuthor", fields: [userId], references: [id])
+  createdAt      DateTime        @default(now())
+
+  @@index([productId])
+  @@index([type])
+  @@index([createdAt])
+  @@index([fromLocationId])
+  @@index([toLocationId])
+  @@index([purchaseOrderId])
+}
+
+// ---------------------------------------------------------------------------
+// Purchasing
+// ---------------------------------------------------------------------------
+
+enum PurchaseOrderStatus {
+  draft
+  ordered
+  partially_received
+  received
+  closed
+}
+
+model PurchaseOrder {
+  id           String              @id @default(cuid())
+  number       String              @unique
+  supplierId   String
+  supplier     Supplier            @relation(fields: [supplierId], references: [id])
+  status       PurchaseOrderStatus @default(draft)
+  expectedDate DateTime?
+  reference    String?
+  note         String?
+  createdById  String
+  createdBy    User                @relation("PurchaseOrderCreator", fields: [createdById], references: [id])
+  orderedAt    DateTime?
+  closedAt     DateTime?
+  createdAt    DateTime            @default(now())
+  updatedAt    DateTime            @updatedAt
+
+  lines     PurchaseOrderLine[]
+  movements StockMovement[]
+
+  @@index([supplierId])
+  @@index([status])
+}
+
+model PurchaseOrderLine {
+  id              String        @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  productId       String
+  product         Product       @relation(fields: [productId], references: [id])
+  orderedQty      Int
+  receivedQty     Int           @default(0)
+  unitCost        Int // integer cents
+
+  @@index([purchaseOrderId])
+  @@index([productId])
+}
+
+// ---------------------------------------------------------------------------
+// Settings (single row, id = 1)
+// ---------------------------------------------------------------------------
+
+model Settings {
+  id                       Int       @id @default(1)
+  orgName                  String    @default("stockstuff")
+  currencySymbol           String    @default("$")
+  allowNegativeStock       Boolean   @default(false)
+  defaultReceiveLocationId String?
+  defaultReceiveLocation   Location? @relation("DefaultReceiveLocation", fields: [defaultReceiveLocationId], references: [id])
+  lowStockDigest           Boolean   @default(false)
+  updatedAt                DateTime  @updatedAt
+}
